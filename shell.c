@@ -1,9 +1,15 @@
-/*
- * tsh - A tiny shell program with job control
+/* tsh - A tiny shell program with job control (MP1 full, hardened)
  *
- * <Put your name and login ID here>
+ * What this shell supports (brief):
+ *   - Parse simple commands and pipelines: A | B | C [&]
+ *   - Builtins: exit/quit, cd, jobs, bg, fg
+ *   - One pipeline = one job (single process group PGID)
+ *   - Foreground job owns the terminal; Ctrl-C/Z are delivered to FG PGID
+ *   - Reap children on SIGCHLD; avoid zombies; handle stop/continue
+ *   - Close unused pipe ends to avoid FD leaks / deadlocks
  */
 
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -13,502 +19,657 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <termios.h>
 
-/* Misc manifest constants */
-#define MAXLINE    1024   /* max line size */
-#define MAXARGS     128   /* max args on a command line */
-#define MAXJOBS      16   /* max jobs at any point in time */
-#define MAXJID    1<<16   /* max job ID */
+#define MAXLINE    1024
+#define MAXARGS     128
+#define MAXJOBS      16
+#define MAXJID    (1<<16)
+#define MAXCMDS      16
+#define MAXPROCS     64
 
-/* Job states */
-#define UNDEF 0 /* undefined */
-#define FG 1    /* running in foreground */
-#define BG 2    /* running in background */
-#define ST 3    /* stopped */
+/* job.state values */
+#define UNDEF 0
+#define FG    1
+#define BG    2
+#define ST    3
 
-/*
- * Jobs states: FG (foreground), BG (background), ST (stopped)
- * Job state transitions and enabling actions:
- *     FG -> ST  : ctrl-z
- *     ST -> FG  : fg command
- *     ST -> BG  : bg command
- *     BG -> FG  : fg command
- * At most 1 job can be in the FG state.
+extern char **environ;
+static char prompt[] = "tsh> ";
+static int  verbose = 0;
+static int  nextjid = 1;
+
+/* Terminal ownership / shell's own process group */
+static int   shell_tty = -1;
+static pid_t shell_pgid = -1;
+
+/* A pipeline is tracked as one job. We store:
+ *  - pgid (and pid alias): the process group id for the job
+ *  - jid: small shell-local id for fg/bg/jobs
+ *  - state: FG/BG/ST
+ *  - cmdline: original text (sanitized for display)
+ *  - pids[] and nprocs: accounting for member processes
  */
+struct job_t {
+    pid_t pid;                /* stored as pgid (leader) */
+    int   jid;
+    int   state;              /* UNDEF/FG/BG/ST */
+    char  cmdline[MAXLINE];   /* sanitized (no trailing &) */
 
-/* Global variables */
-extern char **environ;      /* defined in libc */
-char prompt[] = "tsh> ";    /* command line prompt (DO NOT CHANGE) */
-int verbose = 0;            /* if true, print additional output */
-int nextjid = 1;            /* next job ID to allocate */
-char sbuf[MAXLINE];         /* for composing sprintf messages */
-
-struct job_t {              /* The job struct */
-	pid_t pid;              /* job PID */
-	int jid;                /* job ID [1, 2, ...] */
-	int state;              /* UNDEF, BG, FG, or ST */
-	char cmdline[MAXLINE];  /* command line */
+    pid_t pgid;               /* == leader pid */
+    int   nprocs;             /* alive process count */
+    pid_t pids[MAXPROCS];     /* child PIDs */
 };
-struct job_t jobs[MAXJOBS]; /* The job list */
-/* End global variables */
+static struct job_t jobs[MAXJOBS];
 
+/* Prototypes */
+static void   eval(char *cmdline);
+static int    builtin_cmd(char **argv);
+static void   do_bgfg(char **argv);
+static void   waitfg(pid_t pgid);
+static void   launch_pipeline(char ***argvv, int ncmds, int bg, const char *printline);
 
-/* Function prototypes */
+static void   sigchld_handler(int sig);
+static void   sigtstp_handler(int sig);
+static void   sigint_handler(int sig);
+static void   sigquit_handler(int sig);
 
-/* Here are the functions that you will implement */
-void eval(char *cmdline);
-int builtin_cmd(char **argv);
-void do_bgfg(char **argv);
-void waitfg(pid_t pid);
+static void   clearjob(struct job_t *job);
+static void   initjobs(struct job_t *jobs);
+static int    addjob(struct job_t *jobs, pid_t pgid, int state, const char *cmdline);
+static int    deletejob(struct job_t *jobs, pid_t pgid);
+static pid_t  fgpid(struct job_t *jobs);
+static struct job_t *getjobpid(struct job_t *jobs, pid_t pgid);
+static struct job_t *getjobjid(struct job_t *jobs, int jid);
+static int    pid2jid(pid_t pgid);
+static void   listjobs(struct job_t *jobs);
 
-void sigchld_handler(int sig);
-void sigtstp_handler(int sig);
-void sigint_handler(int sig);
+static void   unix_error(const char *msg);
+static void   app_error(const char *msg);
+typedef void  handler_t(int);
+static handler_t *Signal(int signum, handler_t *handler);
 
-/* Here are helper routines that we've provided for you */
-int parseline(const char *cmdline, char **argv);
-void sigquit_handler(int sig);
+/* Utility: decimal digits only (no sign). Used by bg/fg argument parsing. */
+static int  is_number(const char *s){ if(!s||!*s) return 0; for(;*s;s++) if(!isdigit((unsigned char)*s)) return 0; return 1; }
+/* Utility: strip trailing '\n' from fgets input. */
+static void rstrip_newline(char *s){ if(!s) return; size_t n=strlen(s); if(n && s[n-1]=='\n') s[n-1]='\0'; }
 
-void clearjob(struct job_t *job);
-void initjobs(struct job_t *jobs);
-int maxjid(struct job_t *jobs);
-int addjob(struct job_t *jobs, pid_t pid, int state, char *cmdline);
-int deletejob(struct job_t *jobs, pid_t pid);
-pid_t fgpid(struct job_t *jobs);
-struct job_t *getjobpid(struct job_t *jobs, pid_t pid);
-struct job_t *getjobjid(struct job_t *jobs, int jid);
-int pid2jid(pid_t pid);
-void listjobs(struct job_t *jobs);
+/* Trim leading/trailing spaces in-place; return new length. */
+static int trim_inplace(char *s){
+    if(!s) return 0;
+    size_t n = strlen(s);
+    size_t i = 0, j = n ? n-1 : 0;
+    while (i<n && isspace((unsigned char)s[i])) i++;
+    while (j+1>i && isspace((unsigned char)s[j])) j--;
+    if (i>0) memmove(s, s+i, j+1-i+1);
+    s[j+1-i] = '\0';
+    return (int)strlen(s);
+}
 
-void usage(void);
-void unix_error(char *msg);
-void app_error(char *msg);
-typedef void handler_t(int);
-handler_t *Signal(int signum, handler_t *handler);
+/* Detect and remove a trailing '&' that is outside quotes; set *bg if removed. */
+static void strip_trailing_amp(char *line, int *bg){
+    *bg = 0;
+    int in_single = 0, in_double = 0, esc = 0;
+    int last_amp = -1;
+    for (int i=0; line[i]; ++i){
+        char c = line[i];
+        if (esc){ esc = 0; continue; }
+        if (!in_double && c=='\''){ in_single = !in_single; continue; }
+        if (!in_single && c=='"'){  in_double = !in_double; continue; }
+        if (!in_single && !in_double && c=='\\'){ esc = 1; continue; }
+        if (!in_single && !in_double && c=='&') last_amp = i;
+    }
+    if (last_amp < 0) return;
+    int i = last_amp + 1;
+    while (line[i] && isspace((unsigned char)line[i])) i++;
+    if (line[i] != '\0') return; /* not trailing */
+    if (last_amp == 0 || isspace((unsigned char)line[last_amp-1])) {
+        line[last_amp] = '\0';
+        int L = (int)strlen(line);
+        while (L>0 && isspace((unsigned char)line[L-1])) line[--L] = '\0';
+        *bg = 1;
+    }
+}
 
-/*
- * main - The shell's main routine
+/* Tokenize a single command segment (no pipes). Handles simple quotes/escapes. */
+static char** tokenize_segment(const char *seg){
+    char **argv = calloc(MAXARGS, sizeof(char*));
+    if(!argv) return NULL;
+    int argc = 0;
+    const char *p = seg;
+    char buf[MAXLINE];
+    int bi = 0;
+
+    while (*p){
+        while (isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        bi = 0;
+        int in_single = 0, in_double = 0;
+        while (*p){
+            if (!in_single && !in_double && isspace((unsigned char)*p)) break;
+            if (!in_double && *p=='\''){ in_single = !in_single; p++; continue; }
+            if (!in_single && *p=='"'){  in_double = !in_double; p++; continue; }
+            if (!in_single && !in_double && *p=='\\'){
+                p++; if (!*p) break; buf[bi++] = *p++; continue;
+            }
+            buf[bi++] = *p++;
+            if (bi >= MAXLINE-2) break;
+        }
+        buf[bi] = '\0';
+        argv[argc] = strdup(buf);
+        if(!argv[argc]){ for (int k=0;k<argc;k++) free(argv[k]); free(argv); return NULL; }
+        argc++; if (argc >= MAXARGS-1) break;
+    }
+    argv[argc] = NULL;
+    return argv;
+}
+
+/* Free argv arrays produced by parse_pipeline/tokenize_segment. */
+static void free_argvv(char ***argvv, int ncmds){
+    if(!argvv) return;
+    for (int i=0;i<ncmds;i++){
+        if(!argvv[i]) continue;
+        for(int k=0; argvv[i][k]; k++) free(argvv[i][k]);
+        free(argvv[i]);
+    }
+}
+
+/* Split a command line into pipeline segments, respecting quotes and escapes.
+ * Also detects a trailing '&' and returns bg=1 if present.
+ * Returns 0 on success, -1 on syntax error (e.g., empty segment).
  */
-int main(int argc, char **argv)
-{
-	char c;
-	char cmdline[MAXLINE];
-	int emit_prompt = 1; /* emit prompt (default) */
+static int parse_pipeline(char *line, char ***argvv, int *ncmds, int *bg){
+    *ncmds=0; *bg=0; if(!line) return -1;
+    rstrip_newline(line);
+    trim_inplace(line);
+    strip_trailing_amp(line, bg);
 
-	/*
-	 * Redirect stderr to stdout (so that driver will get all output
-	 * on the pipe connected to stdout)
-	 */
-	dup2(1, 2);
+    int in_single = 0, in_double = 0, esc = 0;
+    char *seg_start = line;
 
-	/* Parse the command line */
-	while ((c = getopt(argc, argv, "hvp")) != EOF) {
-		switch (c) {
-			/* Print help message */
-			case 'h':
-				usage();
-				break;
+    for (int i=0;; ++i){
+        char c = line[i];
+        int end = (c == '\0');
 
-			/* Emit additional diagnostic info */
-			case 'v':
-				verbose = 1;
-				break;
+        if (!end){
+            if (esc){ esc = 0; continue; }
+            if (!in_double && c=='\''){ in_single = !in_single; continue; }
+            if (!in_single && c=='"'){  in_double = !in_double; continue; }
+            if (!in_single && !in_double && c=='\\'){ esc = 1; continue; }
+        }
 
-			/* Don't print a prompt */
-			case 'p':
-				 /* Usefule for automatic testing */
-				emit_prompt = 0;
-				break;
-
-			default:
-				usage();
-		}
-	}
-
-	/* Install the signal handlers */
-
-	/* These are the ones you will need to implement */
-	Signal(SIGINT,  sigint_handler);   /* ctrl-c */
-	Signal(SIGTSTP, sigtstp_handler);  /* ctrl-z */
-	Signal(SIGCHLD, sigchld_handler);  /* Terminated or stopped child */
-
-	/* This one provides a clean way to kill the shell */
-	Signal(SIGQUIT, sigquit_handler);
-
-	/* Initialize the job list */
-	initjobs(jobs);
-
-	/* Execute the shell's read/eval loop */
-	while (1) {
-		/* Read command line */
-		if (emit_prompt) {
-			printf("%s", prompt);
-			fflush(stdout);
-		}
-		if ((fgets(cmdline, MAXLINE, stdin) == NULL) && ferror(stdin))
-			app_error("fgets error");
-		if (feof(stdin)) {
-			/* End of file (ctrl-d) */
-			fflush(stdout);
-			exit(0);
-		}
-
-		/* Evaluate the command line */
-		eval(cmdline);
-		fflush(stdout);
-		fflush(stdout);
-	}
-
-	exit(0); /* control never reaches here */
+        if (end || (!in_single && !in_double && c=='|')){
+            if (!end) line[i] = '\0';
+            if (trim_inplace(seg_start) == 0){
+                fprintf(stderr, "syntax error near unexpected token `|'\n");
+                return -1;
+            }
+            argvv[*ncmds] = tokenize_segment(seg_start);
+            if (!argvv[*ncmds]) return -1;
+            (*ncmds)++;
+            if (*ncmds >= MAXCMDS){
+                fprintf(stderr, "too many pipeline segments\n");
+                return -1;
+            }
+            if (end) break;
+            seg_start = line + i + 1;
+        }
+    }
+    if (*ncmds == 0){
+        fprintf(stderr, "empty command\n");
+        return -1;
+    }
+    return 0;
 }
 
-/*
- * eval - Evaluate the command line that the user has just typed in
- *
- * If the user has requested a built-in command (quit, jobs, bg or fg)
- * then execute it immediately. Otherwise, fork a child process and
- * run the job in the context of the child. If the job is running in
- * the foreground, wait for it to terminate and then return.  Note:
- * each child process must have a unique process group ID so that our
- * background children don't receive SIGINT (SIGTSTP) from the kernel
- * when we type ctrl-c (ctrl-z) at the keyboard.
-*/
-void eval(char *cmdline)
-{
-	return;
+/* Job table helpers */
+static void clearjob(struct job_t *job){
+    job->pid=0; job->jid=0; job->state=UNDEF; job->cmdline[0]='\0';
+    job->pgid=0; job->nprocs=0;
+    for(int i=0;i<MAXPROCS;i++) job->pids[i]=0;
 }
+static void initjobs(struct job_t *jobs){ for(int i=0;i<MAXJOBS;i++) clearjob(&jobs[i]); }
 
-/*
- * parseline - Parse the command line and build the argv array.
- *
- * Characters enclosed in single quotes are treated as a single
- * argument.  Return true if the user has requested a BG job, false if
- * the user has requested a FG job.
+/* Allocate a job slot for pgid, set initial state/cmdline, assign a new jid.
+ * Returns 1 on success, 0 if table is full or pgid invalid.
  */
-int parseline(const char *cmdline, char **argv)
-{
-	static char array[MAXLINE]; /* holds local copy of command line */
-	char *buf = array;          /* ptr that traverses command line */
-	char *delim;                /* points to first space delimiter */
-	int argc;                   /* number of args */
-	int bg;                     /* background job? */
-
-	strcpy(buf, cmdline);
-	buf[strlen(buf)-1] = ' ';  /* replace trailing '\n' with space */
-	while (*buf && (*buf == ' ')) /* ignore leading spaces */
-		buf++;
-
-	/* Build the argv list */
-	argc = 0;
-	if (*buf == '\'') {
-		buf++;
-		delim = strchr(buf, '\'');
-	} else {
-		delim = strchr(buf, ' ');
-	}
-
-	while (delim) {
-		argv[argc++] = buf;
-		*delim = '\0';
-		buf = delim + 1;
-		while (*buf && (*buf == ' ')) /* ignore spaces */
-			buf++;
-
-		if (*buf == '\'') {
-			buf++;
-			delim = strchr(buf, '\'');
-		} else {
-			delim = strchr(buf, ' ');
-		}
-	}
-	argv[argc] = NULL;
-
-	if (argc == 0)  /* ignore blank line */
-		return 1;
-
-	/* should the job run in the background? */
-	if ((bg = (*argv[argc-1] == '&')) != 0) {
-		argv[--argc] = NULL;
-	}
-	return bg;
+static int addjob(struct job_t *jobs, pid_t pgid, int state, const char *cmdline){
+    if (pgid < 1) return 0;
+    for (int i=0;i<MAXJOBS;i++){
+        if (jobs[i].pid == 0){
+            jobs[i].pid = pgid;
+            jobs[i].pgid= pgid;
+            jobs[i].state = state;
+            jobs[i].jid = nextjid++;
+            if (nextjid > MAXJID) nextjid = 1;              /* wrap */
+            strncpy(jobs[i].cmdline, cmdline, MAXLINE-1);
+            jobs[i].cmdline[MAXLINE-1]='\0';
+            jobs[i].nprocs = 0;
+            for(int k=0;k<MAXPROCS;k++) jobs[i].pids[k]=0;
+            return 1;
+        }
+    }
+    printf("Tried to create too many jobs\n");
+    return 0;
 }
 
-/*
- * builtin_cmd - If the user has typed a built-in command then execute
- *    it immediately.
+/* Delete a job by pgid. JIDs will continue to increase monotonically. */
+static int deletejob(struct job_t *jobs, pid_t pgid){
+    if (pgid < 1) return 0;
+    for (int i=0;i<MAXJOBS;i++){
+        if (jobs[i].pid == pgid){
+            clearjob(&jobs[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static pid_t fgpid(struct job_t *jobs){
+    for (int i=0;i<MAXJOBS;i++)
+        if (jobs[i].state == FG) return jobs[i].pid; /* stored as pgid */
+    return 0;
+}
+static struct job_t *getjobpid(struct job_t *jobs, pid_t pgid){
+    if (pgid < 1) return NULL;
+    for (int i=0;i<MAXJOBS;i++)
+        if (jobs[i].pid == pgid) return &jobs[i];
+    return NULL;
+}
+static struct job_t *getjobjid(struct job_t *jobs, int jid){
+    if (jid < 1) return NULL;
+    for (int i=0;i<MAXJOBS;i++)
+        if (jobs[i].jid == jid) return &jobs[i];
+    return NULL;
+}
+static int pid2jid(pid_t pgid){
+    if (pgid < 1) return 0;
+    for (int i=0;i<MAXJOBS;i++)
+        if (jobs[i].pid == pgid) return jobs[i].jid;
+    return 0;
+}
+
+/* Print background and stopped jobs in "<jid>: <cmdline>" format. */
+static void listjobs(struct job_t *jobs){
+    for (int i=0;i<MAXJOBS;i++){
+        if (jobs[i].pid != 0 && (jobs[i].state==BG || jobs[i].state==ST)) {
+            size_t L=strlen(jobs[i].cmdline);
+            int has_n = (L>0 && jobs[i].cmdline[L-1]=='\n');
+            if (has_n) printf("%d: %s", jobs[i].jid, jobs[i].cmdline);
+            else       printf("%d: %s\n", jobs[i].jid, jobs[i].cmdline);
+        }
+    }
+}
+
+/* Wrapper to install a handler with SA_RESTART. */
+static handler_t *Signal(int signum, handler_t *handler){
+    struct sigaction action, old_action;
+    action.sa_handler = handler;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART;
+    if (sigaction(signum, &action, &old_action) < 0){
+        fprintf(stdout, "Signal error: %s\n", strerror(errno));
+        exit(1);
+    }
+    return old_action.sa_handler;
+}
+
+/* Forward Ctrl-C (SIGINT) to the foreground process group. */
+static void sigint_handler(int sig){
+    pid_t pg = fgpid(jobs);
+    if (pg != 0) { if (kill(-pg, SIGINT) < 0) perror("kill(SIGINT)"); }
+}
+/* Forward Ctrl-Z (SIGTSTP) to the foreground process group. */
+static void sigtstp_handler(int sig){
+    pid_t pg = fgpid(jobs);
+    if (pg != 0) { if (kill(-pg, SIGTSTP) < 0) perror("kill(SIGTSTP)"); }
+}
+/* Allow clean abort via SIGQUIT (optional). */
+static void sigquit_handler(int sig){
+    printf("Terminating after receipt of SIGQUIT signal\n");
+    exit(1);
+}
+
+/* Find the job that contains a given child pid (search its pids[]). */
+static struct job_t* find_job_containing_child(pid_t pid){
+    for (int i = 0; i < MAXJOBS; i++) {
+        if (jobs[i].jid == 0) continue;
+        if (jobs[i].pgid == pid) return &jobs[i];
+        for (int k = 0; k < MAXPROCS; k++) {
+            if (jobs[i].pids[k] == pid) return &jobs[i];
+        }
+    }
+    return NULL;
+}
+
+/* SIGCHLD handler:
+ * - Reap children (WNOHANG|WUNTRACED|WCONTINUED)
+ * - Mark ST on stop; BG on continue; delete job when last process exits.
+ * - For FG jobs terminated by a signal (except SIGPIPE), print a notice.
  */
-int builtin_cmd(char **argv)
-{
-	return 0;     /* not a builtin command */
+static void sigchld_handler(int sig){
+    int olderr = errno;
+    int status; pid_t pid;
+
+    while ((pid = waitpid(-1, &status, WNOHANG | WUNTRACED | WCONTINUED)) > 0){
+        struct job_t *job = find_job_containing_child(pid);
+        if (!job){
+            pid_t pg = -1;
+            if ((pg = getpgid(pid)) > 0) job = getjobpid(jobs, pg);
+        }
+        if (!job) continue;
+
+        if (WIFSTOPPED(status)){
+            job->state = ST;
+            fprintf(stdout, "Job %d stopped by signal %d\n", job->jid, WSTOPSIG(status));
+            continue;
+        }
+        if (WIFCONTINUED(status)){
+            if (job->state != FG) job->state = BG;
+            continue;
+        }
+
+        /* Child exited or was killed. */
+        for (int k=0; k<MAXPROCS; k++){
+            if (job->pids[k] == pid) { job->pids[k] = 0; break; }
+        }
+        if (WIFSIGNALED(status)){
+            int sigterm = WTERMSIG(status);
+            if (job->state == FG && sigterm != SIGPIPE){
+                fprintf(stdout, "Job %d terminated by signal %d\n", job->jid, sigterm);
+            }
+        }
+        if (job->nprocs > 0) job->nprocs--;
+        if (job->nprocs <= 0){
+            deletejob(jobs, job->pgid);
+        }
+    }
+    errno = olderr;
 }
 
-/*
- * do_bgfg - Execute the builtin bg and fg commands
+/* Block until the given pgid is no longer the foreground job.
+ * We block SIGCHLD around the loop and use sigsuspend() to avoid the check/notify race.
  */
-void do_bgfg(char **argv)
-{
-	return;
+static void waitfg(pid_t pgid){
+    sigset_t block, prev, empty;
+    sigemptyset(&block);
+    sigaddset(&block, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &block, &prev);
+
+    sigemptyset(&empty);
+    while (fgpid(jobs) == pgid){
+        sigsuspend(&empty);
+    }
+    sigprocmask(SIG_SETMASK, &prev, NULL);
 }
 
-/*
- * waitfg - Block until process pid is no longer the foreground process
+/* Fork/exec a pipeline, put all children in the same PGID, and either:
+ *  - FG: attach terminal, wait, then restore shell's PGID; or
+ *  - BG: print single job line.
+ * 'printline' is the command text without a trailing '&' (for display).
  */
-void waitfg(pid_t pid)
-{
-	return;
+static void launch_pipeline(char ***argvv, int ncmds, int bg, const char *printline){
+    if (ncmds < 1) return;
+
+    int pipes[MAXCMDS-1][2];
+    for (int i=0;i<ncmds-1;i++){
+        if (pipe(pipes[i]) < 0) unix_error("pipe");
+    }
+
+    /* Avoid SIGCHLD races during setup. */
+    sigset_t mask, prev;
+    sigemptyset(&mask); sigaddset(&mask, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &mask, &prev);
+
+    pid_t pgid = 0;
+
+    for (int i=0;i<ncmds;i++){
+        pid_t pid = fork();
+        if (pid < 0) unix_error("fork");
+
+        if (pid == 0){
+            /* --- child ---: restore default handlers and signals */
+            sigset_t empty; sigemptyset(&empty);
+            sigprocmask(SIG_SETMASK, &empty, NULL);
+            Signal(SIGINT,  SIG_DFL);
+            Signal(SIGTSTP, SIG_DFL);
+            Signal(SIGQUIT, SIG_DFL);
+            Signal(SIGPIPE, SIG_DFL);
+
+            /* Set process group: first child becomes leader; others join it. */
+            if (pgid == 0){
+                if (setpgid(0, 0) < 0 && errno != EACCES) perror("setpgid(child leader)");
+            } else {
+                if (setpgid(0, pgid) < 0 && errno != EACCES) perror("setpgid(child member)");
+            }
+
+            /* Connect pipes for stdin/stdout as needed. */
+            if (i > 0)       { if (dup2(pipes[i-1][0], STDIN_FILENO)  < 0) perror("dup2 stdin"); }
+            if (i < ncmds-1) { if (dup2(pipes[i][1],  STDOUT_FILENO) < 0) perror("dup2 stdout"); }
+            for (int k=0;k<ncmds-1;k++){ close(pipes[k][0]); close(pipes[k][1]); }
+
+            execvp(argvv[i][0], argvv[i]);
+            fprintf(stderr, "%s: Command not found\n", argvv[i][0]);
+            _exit(127);
+        } else {
+            /* --- parent ---: remember leader pid as pgid, group all children */
+            if (pgid == 0) pgid = pid;
+            if (setpgid(pid, pgid) < 0 && errno != EACCES) {
+                perror("setpgid(parent)");
+            }
+
+            if (i==0){
+                addjob(jobs, pgid, bg ? BG : FG, printline);
+            }
+            struct job_t *J = getjobpid(jobs, pgid);
+            if (J){
+                for (int t=0; t<MAXPROCS; t++){
+                    if (J->pids[t] == 0) { J->pids[t] = pid; break; }
+                }
+                J->pgid = pgid;
+            }
+        }
+    }
+
+    /* Parent closes all its pipe FDs. */
+    for (int i=0;i<ncmds-1;i++){ close(pipes[i][0]); close(pipes[i][1]); }
+
+    /* Store final process count for this job. */
+    {
+        struct job_t *J = getjobpid(jobs, pgid);
+        if (J){ J->nprocs = ncmds; J->pgid = pgid; }
+    }
+
+    /* Foreground: give terminal to job. */
+    if (!bg){
+        if (tcsetpgrp(shell_tty, pgid) < 0 && errno != ENOTTY) { }
+    }
+
+    /* Unblock SIGCHLD and proceed based on FG/BG. */
+    sigprocmask(SIG_SETMASK, &prev, NULL);
+
+    if (bg){
+        struct job_t *J = getjobpid(jobs, pgid);
+        if (J){
+            int jid = J->jid;
+            size_t L=strlen(J->cmdline);
+            int has_n=(L>0 && J->cmdline[L-1]=='\n');
+            if (has_n) printf("%d: %s", jid, J->cmdline);
+            else       printf("%d: %s\n", jid, J->cmdline);
+        }
+    } else {
+        waitfg(pgid);
+        if (tcsetpgrp(shell_tty, shell_pgid) < 0 && errno != ENOTTY) { }
+        fflush(stdout);
+    }
 }
 
-/*****************
- * Signal handlers
- *****************/
+/* Parse→maybe builtin→otherwise launch. Keeps a sanitized copy for job print. */
+static void eval(char *cmdline){
+    char original[MAXLINE];
+    strncpy(original, cmdline, sizeof(original)-1);
+    original[sizeof(original)-1]='\0';
 
-/*
- * sigchld_handler - The kernel sends a SIGCHLD to the shell whenever
- *     a child job terminates (becomes a zombie), or stops because it
- *     received a SIGSTOP or SIGTSTP signal. The handler reaps all
- *     available zombie children, but doesn't wait for any other
- *     currently running children to terminate.
+    char line[MAXLINE];
+    strncpy(line, cmdline, sizeof(line)-1);
+    line[sizeof(line)-1]='\0';
+
+    /* Ignore all-whitespace lines. */
+    int only_ws=1; for(char *p=line; *p; ++p){ if(!isspace((unsigned char)*p)){ only_ws=0; break; } }
+    if (only_ws) return;
+
+    /* A cleaned job text for display (remove newline and trailing '&'). */
+    char jobtext[MAXLINE];
+    strncpy(jobtext, original, sizeof(jobtext)-1);
+    jobtext[sizeof(jobtext)-1] = '\0';
+    rstrip_newline(jobtext);
+    int tmpbg=0; strip_trailing_amp(jobtext, &tmpbg);
+    trim_inplace(jobtext);
+
+    char **argvv[MAXCMDS] = {0};
+    int ncmds=0, bg=0;
+    if (parse_pipeline(line, argvv, &ncmds, &bg) < 0 || ncmds==0){
+        free_argvv(argvv, ncmds);
+        return;
+    }
+
+    /* Only single-segment lines can be builtins. */
+    if (ncmds == 1){
+        if (argvv[0] && argvv[0][0] && builtin_cmd(argvv[0])){
+            free_argvv(argvv, ncmds);
+            return;
+        }
+    }
+
+    launch_pipeline(argvv, ncmds, bg, jobtext);
+    free_argvv(argvv, ncmds);
+}
+
+/* Builtins:
+ *  - exit/quit: terminate the shell
+ *  - cd [dir]: change working directory (cd ~ uses $HOME)
+ *  - jobs: list BG/ST jobs
+ *  - bg %JID | bg PGID: continue a job in background
+ *  - fg %JID | fg PGID: bring a job to foreground
+ * Returns 1 if handled here, 0 otherwise.
  */
-void sigchld_handler(int sig)
-{
-	return;
+static int builtin_cmd(char **argv){
+    if (!argv[0]) return 1;
+
+    if (!strcmp(argv[0], "quit") || !strcmp(argv[0], "exit")) {
+        exit(0);
+    }
+    if (!strcmp(argv[0], "cd")) {
+        const char *dir = argv[1];
+        if (!dir || !strcmp(dir,"~")) dir=getenv("HOME");
+        if (!dir) { fprintf(stdout, "cd: HOME not set\n"); return 1; }
+        if (chdir(dir) < 0) perror("cd");
+        return 1;
+    }
+    if (!strcmp(argv[0], "jobs")) {
+        listjobs(jobs);
+        return 1;
+    }
+    if (!strcmp(argv[0], "bg") || !strcmp(argv[0], "fg")) {
+        do_bgfg(argv);
+        return 1;
+    }
+    if (!strcmp(argv[0], "&")) return 1; /* ignore stand-alone & */
+    return 0;
 }
 
-/*
- * sigint_handler - The kernel sends a SIGINT to the shell whenver the
- *    user types ctrl-c at the keyboard.  Catch it and send it along
- *    to the foreground job.
- */
-void sigint_handler(int sig)
-{
-	return;
+/* bg/fg: accept %JID or a PGID. For fg, attach terminal, SIGCONT, wait, restore. */
+static void do_bgfg(char **argv){
+    if (!argv[1]) { printf("%s command requires PID or %%jobid\n", argv[0]); return; }
+
+    struct job_t *job = NULL;
+
+    if (argv[1][0]=='%'){
+        int jid = atoi(argv[1]+1);
+        if (jid<=0 || !(job=getjobjid(jobs,jid))){
+            printf("%s: No such job\n", argv[1]); return;
+        }
+    } else if (is_number(argv[1])){
+        pid_t pg = (pid_t)atoi(argv[1]);
+        job = getjobpid(jobs, pg);
+        if (!job){ printf("(%d): No such process\n", (int)pg); return; }
+    } else {
+        printf("%s: argument must be a PID or %%jobid\n", argv[0]); return;
+    }
+
+    if (!strcmp(argv[0], "bg")){
+        if (kill(-job->pgid, SIGCONT) < 0) perror("kill(SIGCONT)");
+        job->state = BG;
+        size_t L=strlen(job->cmdline);
+        int has_n=(L>0 && job->cmdline[L-1]=='\n');
+        if (has_n) printf("%d: %s", job->jid, job->cmdline);
+        else       printf("%d: %s\n", job->jid, job->cmdline);
+    } else {
+        if (tcsetpgrp(shell_tty, job->pgid) < 0 && errno != ENOTTY) { }
+        if (kill(-job->pgid, SIGCONT) < 0) perror("kill(SIGCONT)");
+        job->state = FG;
+        waitfg(job->pgid);
+        if (tcsetpgrp(shell_tty, shell_pgid) < 0 && errno != ENOTTY) { }
+        fflush(stdout);
+    }
 }
 
-/*
- * sigtstp_handler - The kernel sends a SIGTSTP to the shell whenever
- *     the user types ctrl-z at the keyboard. Catch it and suspend the
- *     foreground job by sending it a SIGTSTP.
- */
-void sigtstp_handler(int sig)
-{
-	return;
+/* main(): initialize process group/tty, install handlers, and run read/eval loop. */
+int main(int argc, char **argv){
+    int c; char cmdline[MAXLINE];
+    int emit_prompt = 1;
+
+    while ((c = getopt(argc, argv, "hvp")) != -1) {
+        switch (c) {
+            case 'h':
+                printf("Usage: shell [-hvp]\n");
+                printf("   -h   print this message\n");
+                printf("   -v   print additional diagnostic information\n");
+                printf("   -p   do not emit a command prompt\n");
+                exit(0);
+            case 'v': verbose = 1; break;
+            case 'p': emit_prompt = 0; break;
+            default:
+                printf("Usage: shell [-hvp]\n"); exit(1);
+        }
+    }
+
+    shell_tty = STDIN_FILENO;
+    if (isatty(shell_tty)) {
+        shell_pgid = getpid();
+        if (setpgid(0, shell_pgid) < 0 && errno != EACCES) { perror("setpgid(shell)"); }
+        if (tcsetpgrp(shell_tty, shell_pgid) < 0 && errno != ENOTTY) { }
+        /* Ignore TTOU/TTIN so tcsetpgrp from background does not stop the shell. */
+        Signal(SIGTTOU, SIG_IGN);
+        Signal(SIGTTIN, SIG_IGN);
+    } else {
+        shell_pgid = getpgrp();
+    }
+
+    Signal(SIGINT,  sigint_handler);
+    Signal(SIGTSTP, sigtstp_handler);
+    Signal(SIGCHLD, sigchld_handler);
+    Signal(SIGQUIT, sigquit_handler);
+
+    initjobs(jobs);
+
+    while (1){
+        if (emit_prompt) { printf("%s", prompt); fflush(stdout); }
+        if (!fgets(cmdline, MAXLINE, stdin)) {
+            if (ferror(stdin)) app_error("fgets error");
+            printf("\n"); /* EOF (Ctrl-D) */
+            exit(0);
+        }
+        eval(cmdline);
+        fflush(stdout);
+    }
 }
 
-/*********************
- * End signal handlers
- *********************/
-
-/***********************************************
- * Helper routines that manipulate the job list
- **********************************************/
-
-/* clearjob - Clear the entries in a job struct */
-void clearjob(struct job_t *job) {
-	job->pid = 0;
-	job->jid = 0;
-	job->state = UNDEF;
-	job->cmdline[0] = '\0';
-}
-
-/* initjobs - Initialize the job list */
-void initjobs(struct job_t *jobs) {
-	int i;
-
-	for (i = 0; i < MAXJOBS; i++)
-		clearjob(&jobs[i]);
-}
-
-/* maxjid - Returns largest allocated job ID */
-int maxjid(struct job_t *jobs)
-{
-	int i, max=0;
-
-	for (i = 0; i < MAXJOBS; i++)
-		if (jobs[i].jid > max)
-			max = jobs[i].jid;
-	return max;
-}
-
-/* addjob - Add a job to the job list */
-int addjob(struct job_t *jobs, pid_t pid, int state, char *cmdline)
-{
-	int i;
-
-	if (pid < 1)
-		return 0;
-
-	for (i = 0; i < MAXJOBS; i++) {
-		if (jobs[i].pid == 0) {
-			jobs[i].pid = pid;
-			jobs[i].state = state;
-			jobs[i].jid = nextjid++;
-			if (nextjid > MAXJOBS)
-				nextjid = 1;
-			strcpy(jobs[i].cmdline, cmdline);
-			if(verbose){
-				printf("Added job [%d] %d %s\n", jobs[i].jid, jobs[i].pid, jobs[i].cmdline);
-			}
-			return 1;
-		}
-	}
-	printf("Tried to create too many jobs\n");
-	return 0;
-}
-
-/* deletejob - Delete a job whose PID=pid from the job list */
-int deletejob(struct job_t *jobs, pid_t pid)
-{
-	int i;
-
-	if (pid < 1)
-		return 0;
-
-	for (i = 0; i < MAXJOBS; i++) {
-		if (jobs[i].pid == pid) {
-			clearjob(&jobs[i]);
-			nextjid = maxjid(jobs)+1;
-			return 1;
-		}
-	}
-	return 0;
-}
-
-/* fgpid - Return PID of current foreground job, 0 if no such job */
-pid_t fgpid(struct job_t *jobs) {
-	int i;
-
-	for (i = 0; i < MAXJOBS; i++)
-		if (jobs[i].state == FG)
-			return jobs[i].pid;
-	return 0;
-}
-
-/* getjobpid  - Find a job (by PID) on the job list */
-struct job_t *getjobpid(struct job_t *jobs, pid_t pid) {
-	int i;
-
-	if (pid < 1)
-		return NULL;
-	for (i = 0; i < MAXJOBS; i++)
-		if (jobs[i].pid == pid)
-			return &jobs[i];
-	return NULL;
-}
-
-/* getjobjid  - Find a job (by JID) on the job list */
-struct job_t *getjobjid(struct job_t *jobs, int jid)
-{
-	int i;
-
-	if (jid < 1)
-		return NULL;
-	for (i = 0; i < MAXJOBS; i++)
-		if (jobs[i].jid == jid)
-			return &jobs[i];
-	return NULL;
-}
-
-/* pid2jid - Map process ID to job ID */
-int pid2jid(pid_t pid)
-{
-	int i;
-
-	if (pid < 1)
-		return 0;
-	for (i = 0; i < MAXJOBS; i++)
-		if (jobs[i].pid == pid) {
-			return jobs[i].jid;
-		}
-	return 0;
-}
-
-/* listjobs - Print the job list */
-void listjobs(struct job_t *jobs)
-{
-	int i;
-
-	for (i = 0; i < MAXJOBS; i++) {
-		if (jobs[i].pid != 0) {
-			printf("[%d] (%d) ", jobs[i].jid, jobs[i].pid);
-			switch (jobs[i].state) {
-				case BG:
-					printf("Running ");
-					break;
-				case FG:
-					printf("Foreground ");
-					break;
-				case ST:
-					printf("Stopped ");
-					break;
-				default:
-					printf("listjobs: Internal error: job[%d].state=%d ",
-					   i, jobs[i].state);
-			}
-			printf("%s", jobs[i].cmdline);
-		}
-	}
-}
-/******************************
- * end job list helper routines
- ******************************/
+/* Minimal wrappers used by the starter style. */
+static void unix_error(const char *msg){ fprintf(stdout, "%s: %s\n", msg, strerror(errno)); exit(1); }
+static void app_error(const char *msg){ fprintf(stdout, "%s\n", msg); exit(1); }
 
 
-/***********************
- * Other helper routines
- ***********************/
 
-/*
- * usage - print a help message
- */
-void usage(void)
-{
-	printf("Usage: shell [-hvp]\n");
-	printf("   -h   print this message\n");
-	printf("   -v   print additional diagnostic information\n");
-	printf("   -p   do not emit a command prompt\n");
-	exit(1);
-}
 
-/*
- * unix_error - unix-style error routine
- */
-void unix_error(char *msg)
-{
-	fprintf(stdout, "%s: %s\n", msg, strerror(errno));
-	exit(1);
-}
 
-/*
- * app_error - application-style error routine
- */
-void app_error(char *msg)
-{
-	fprintf(stdout, "%s\n", msg);
-	exit(1);
-}
-
-/*
- * Signal - wrapper for the sigaction function
- */
-handler_t *Signal(int signum, handler_t *handler)
-{
-	struct sigaction action, old_action;
-
-	action.sa_handler = handler;
-	sigemptyset(&action.sa_mask); /* block sigs of type being handled */
-	action.sa_flags = SA_RESTART; /* restart syscalls if possible */
-
-	if (sigaction(signum, &action, &old_action) < 0)
-		unix_error("Signal error");
-	return (old_action.sa_handler);
-}
-
-/*
- * sigquit_handler - The driver program can gracefully terminate the
- *    child shell by sending it a SIGQUIT signal.
- */
-void sigquit_handler(int sig)
-{
-	printf("Terminating after receipt of SIGQUIT signal\n");
-	exit(1);
-}
